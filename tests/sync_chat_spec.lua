@@ -1,12 +1,13 @@
 local passes, failures = 0, {}
-local now, requests, warnings, sent, hooks, players
+local now, requests, warnings, sent, hooks, players, logs
 local privateMessage = "fixture-private-chat-text"
 
 local function reset()
-    now, requests, warnings, sent, hooks = 0, {}, {}, {}, {}
+    now, requests, warnings, sent, hooks, logs = 0, {}, {}, {}, {}, {}
     SERVER, CLIENT, SAM_LOADED, sam = true, false, false, nil
     isstring = function(value) return type(value) == "string" end
     isnumber = function(value) return type(value) == "number" end
+    istable = function(value) return type(value) == "table" end
     isfunction = function(value) return type(value) == "function" end
     IsValid = function(value) return value && value.valid == true end
     CurTime = function() return now end
@@ -24,10 +25,11 @@ local function reset()
     hook = { Add = function(event, _, callback) hooks[event] = callback end }
     timer = { Simple = function(_, callback) callback() end }
     gmInte = {
-        api = { post = function(endpoint, body, success, failed)
+        api = { postEvent = function(endpoint, body, success, failed)
             requests[#requests + 1] = { endpoint = endpoint, body = body, success = success, failed = failed }
             return true
         end },
+        log = function(message) logs[#logs + 1] = message end,
         getPlayerFormat = function(ply) return { steamID64 = ply:SteamID64() } end,
         getTranslation = function(_, fallback) return fallback end,
         logWarning = function(message) warnings[#warnings + 1] = message end,
@@ -78,6 +80,30 @@ test("repeated failures across players cannot spam diagnostics or expose nonnume
     now = 120
     requests[2].failed("fixture-private-error")
     assert(#warnings == 3 and not warnings[3]:find("fixture-private-error", 1, true))
+end)
+
+test("a connection dropped after sending is not reported as a relay failure", function()
+    reset()
+    gmInte.playerSay(players[1], privateMessage, false)
+    for _, reason in ipairs({ "connection_lost", "connection_error", "connection_replaced" }) do
+        requests[1].failed(503, { error = reason, delivery = "uncertain" })
+    end
+    assert(#warnings == 0 and #sent == 0 and #logs == 3)
+    assert(not logs[1]:find(privateMessage, 1, true))
+end)
+
+test("a message that was never sent or timed out still warns administrators", function()
+    for _, failure in ipairs({
+        { 504, { error = "queue_timeout", delivery = "not_sent" } },
+        { 504, { error = "response_timeout", delivery = "uncertain" } },
+        { 503, { error = "write_failed", delivery = "uncertain" } },
+        { 503, { error = "server_stopping", delivery = "not_sent" } },
+    }) do
+        reset()
+        gmInte.playerSay(players[1], privateMessage, false)
+        requests[1].failed(failure[1], failure[2])
+        assert(#warnings == 1 and #sent == 1, failure[2].error)
+    end
 end)
 
 if #failures > 0 then error(table.concat(failures, "\n")) end

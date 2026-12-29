@@ -3,7 +3,7 @@ function gmInte.sendStatus()
 end
 
 function gmInte.serverStart()
-    gmInte.api.post("/servers/:serverID/start", gmInte.getServerFormat())
+    gmInte.api.postEvent("/servers/:serverID/start", gmInte.getServerFormat())
 end
 
 function gmInte.serverShutDown()

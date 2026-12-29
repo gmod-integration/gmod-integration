@@ -37,7 +37,7 @@ Start with:
 
 - Use the existing global namespace, `gmInte`, only for public cross-file behavior. Prefer `local` for implementation details.
 - Use descriptive, globally unique hook and timer IDs beginning with `gmInte:`.
-- Keep connected operations behind `gmInte.api` and the acknowledged WebSocket transport; use `postLog` only for batchable telemetry. Never add an HTTP fallback or issue platform credentials to players.
+- Keep connected operations behind `gmInte.api` and the acknowledged WebSocket transport; use `postLog` only for batchable telemetry and `postEvent` only for events that stay meaningful when delivered minutes later (they wait for the connection and survive a map change). Requests whose caller needs a timely answer use `get`/`post`. Never add an HTTP fallback or issue platform credentials to players.
 - Keep server-to-client and client-to-server message IDs in the respective allowlist tables in `core/net/`.
 - Guard optional integrations (`sam`, `ULib`, `serverguard`, `DarkRP`, banking addons, AWarn3, and similar globals) before calling them.
 - Keep English translation keys authoritative. Add the English fallback first and update every language file when translations are available. Never rename a key without updating all call sites.

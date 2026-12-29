@@ -1,5 +1,5 @@
 function gmInte.playerWarn(ply, admin, reason)
-  gmInte.api.post("/servers/:serverID/players/" .. ply:SteamID64() .. "/warns", {
+  gmInte.api.postEvent("/servers/:serverID/players/" .. ply:SteamID64() .. "/warns", {
     ["player"] = gmInte.getPlayerFormat(ply),
     ["admin"] = gmInte.getPlayerFormat(admin),
     ["reason"] = reason,
@@ -8,7 +8,7 @@ function gmInte.playerWarn(ply, admin, reason)
 end
 
 function gmInte.playerWarnID(plySteamID64, adminSteamID64, reason)
-  gmInte.api.post("/servers/:serverID/players/" .. plySteamID64 .. "/warns", {
+  gmInte.api.postEvent("/servers/:serverID/players/" .. plySteamID64 .. "/warns", {
     ["adminSteamID64"] = adminSteamID64,
     ["reason"] = reason,
     ["date"] = os.time()

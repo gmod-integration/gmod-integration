@@ -29,6 +29,7 @@ function gmInte.api.requestAPI(params)
         body = params.body,
         success = params.success,
         failed = params.failed,
+        durable = params.durable == true,
     }
     if CLIENT && isfunction(gmInte.sendClientAPI) then return gmInte.sendClientAPI(request) end
     if SERVER && isfunction(gmInte.websocketRequest) then return gmInte.websocketRequest(request) end
@@ -44,12 +45,18 @@ function gmInte.api.post(endpoint, data, onSuccess, onFailed)
     return gmInte.api.requestAPI({ endpoint = endpoint, method = "POST", body = data, success = onSuccess, failed = onFailed })
 end
 
+-- For events whose value does not depend on immediacy (chat, player activity, logs): while the
+-- connection is down they wait up to 10 minutes, across a map change, instead of failing after 30 seconds.
+function gmInte.api.postEvent(endpoint, data, onSuccess, onFailed)
+    return gmInte.api.requestAPI({ endpoint = endpoint, method = "POST", body = data, success = onSuccess, failed = onFailed, durable = true })
+end
+
 local nextLogPacket = {}
 local function flushLogs()
     if #nextLogPacket == 0 then return end
     local packet = nextLogPacket
     nextLogPacket = {}
-    gmInte.api.post("/servers/:serverID/logs", packet, nil, function()
+    gmInte.api.postEvent("/servers/:serverID/logs", packet, nil, function()
         -- Sent events are never blindly replayed: their delivery may already have succeeded.
         gmInte.logWarning("A telemetry batch could not be confirmed", true)
     end)
