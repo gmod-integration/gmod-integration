@@ -1,5 +1,5 @@
 -- Mocked Lua transport tests. These do not exercise Garry's Mod or the GWSockets binary.
-local clock, timers, sockets, serialized, serial, observations
+local clock, timers, sockets, serialized, serial, observations, files
 local passed = 0
 local originalLoad = loadGLua
 
@@ -13,6 +13,7 @@ end
 local function reset(options)
     options = options or {}
     clock, timers, sockets, serialized, serial, observations = 0, {}, {}, {}, 0, { deferred = {}, errors = {}, hints = {} }
+    files = {}
     SERVER, CLIENT = true, false
     isstring = function(value) return type(value) == 'string' end
     istable = function(value) return type(value) == 'table' end
@@ -49,7 +50,16 @@ local function reset(options)
         end,
         JSONToTable = function(value) return clone(serialized[value]) end,
     }
-    file = { Write = function(_, value) observations.persisted = util.JSONToTable(value) end }
+    file = {
+        Write = function(path, value)
+            files[path] = value
+            observations.persisted = util.JSONToTable(value)
+        end,
+        Read = function(path) return files[path] end,
+        Exists = function(path) return files[path] ~= nil or path == 'gm_integration' end,
+        Delete = function(path) files[path] = nil end,
+        CreateDir = function() end,
+    }
     player = { GetAll = function() return {} end, GetBySteamID64 = function() return observations.player end }
     game = { ConsoleCommand = function(command)
         observations.consoleCalls = (observations.consoleCalls or 0) + 1
@@ -209,12 +219,111 @@ end)
 
 test('expires queued requests and bounds the queue count', function()
     local statuses = {}
-    for _ = 1, 128 do assert(gmInte.api.get('/servers/:serverID', nil, function(code) statuses[#statuses + 1] = code end)) end
+    for _ = 1, 512 do assert(gmInte.api.get('/servers/:serverID', nil, function(code) statuses[#statuses + 1] = code end)) end
     assert(gmInte.api.get('/servers/:serverID', nil, function(code) statuses[#statuses + 1] = code end) == false)
     assert(statuses[1] == 429)
     tick(31)
-    assert(#statuses == 129 and statuses[129] == 504)
+    assert(#statuses == 513 and statuses[513] == 504)
     assert(gmInte.api.get('/servers/:serverID'))
+end)
+
+local PERSISTED = 'gm_integration/pending_requests.json'
+local function sentEndpoints(socket)
+    local endpoints = {}
+    for index, packet in ipairs(socket.writes) do endpoints[index] = util.JSONToTable(packet).endpoint end
+    return endpoints
+end
+
+test('events wait for a late reconnection while ordinary requests still fail after 30 seconds', function()
+    local eventFailures, requestFailure = 0, nil
+    assert(gmInte.api.postEvent('/servers/:serverID/players/1/say', { text = 'hello' }, nil, function() eventFailures = eventFailures + 1 end))
+    assert(gmInte.api.get('/servers/:serverID', nil, function(code, body) requestFailure = { code, body } end))
+    tick(31)
+    assert(requestFailure[1] == 504 and requestFailure[2].delivery == 'not_sent' and eventFailures == 0)
+    clock = 300
+    gmInte.setupWebSocket()
+    ready(sockets[#sockets])
+    local endpoints = sentEndpoints(sockets[#sockets])
+    assert(#endpoints == 1 and endpoints[1] == '/servers/server-id/players/1/say')
+end)
+
+test('an event that never finds a connection fails as not sent after ten minutes', function()
+    local failure
+    assert(gmInte.api.postEvent('/servers/:serverID/logs', {}, nil, function(code, body) failure = { code, body } end))
+    tick(599)
+    assert(failure == nil)
+    tick(1)
+    assert(failure[1] == 504 and failure[2].error == 'queue_timeout' and failure[2].delivery == 'not_sent')
+end)
+
+test('a map change saves unsent events, fails other unsent work and never saves sent requests', function()
+    gmInte.setupWebSocket()
+    local socket = sockets[1]
+    ready(socket)
+    for index = 1, 4 do assert(gmInte.api.postEvent('/servers/:serverID/players/' .. index .. '/say', {})) end
+    assert(#socket.writes == 4)
+    local eventFailed, requestFailure = false, nil
+    assert(gmInte.api.postEvent('/servers/:serverID/players/5/disconnect', {}, nil, function() eventFailed = true end))
+    assert(gmInte.api.get('/servers/:serverID', nil, function(code, body) requestFailure = { code, body } end))
+    hook.Run('ShutDown')
+    assert(not eventFailed and requestFailure[1] == 503 and requestFailure[2].error == 'server_stopping')
+    local saved = util.JSONToTable(files[PERSISTED])
+    assert(saved.serverID == 'server-id' and #saved.requests == 1)
+    assert(util.JSONToTable(saved.requests[1].packet).endpoint == '/servers/server-id/players/5/disconnect')
+    assert(saved.requests[1].expiresAt == os.time() + 600)
+    -- Raised by a later shutdown hook while every in-flight slot is still taken.
+    assert(gmInte.api.postEvent('/servers/:serverID/logs', { entries = 1 }))
+    saved = util.JSONToTable(files[PERSISTED])
+    assert(#saved.requests == 2 and util.JSONToTable(saved.requests[2].packet).endpoint == '/servers/server-id/logs')
+end)
+
+test('the next map sends saved events first and deletes the file before using it', function()
+    assert(gmInte.api.postEvent('/servers/:serverID/players/7/disconnect', {}))
+    hook.Run('ShutDown')
+    assert(files[PERSISTED])
+    clock = clock + 20
+    loadGLua('lua/gmod_integration/core/api/sv_websocket.lua')
+    assert(files[PERSISTED] == nil)
+    assert(gmInte.api.postEvent('/servers/:serverID/start', {}))
+    gmInte.setupWebSocket()
+    local socket = sockets[#sockets]
+    ready(socket)
+    local endpoints = sentEndpoints(socket)
+    assert(#endpoints == 2 and endpoints[1] == '/servers/server-id/players/7/disconnect' and endpoints[2] == '/servers/server-id/start')
+    message(socket, { action = 'addon.response', id = util.JSONToTable(socket.writes[1]).id, status = 200, body = {} })
+end)
+
+test('saved events expire, belong to their server and are bounded', function()
+    local function save(serverID, requests)
+        files[PERSISTED] = util.TableToJSON({ serverID = serverID, requests = requests })
+        loadGLua('lua/gmod_integration/core/api/sv_websocket.lua')
+        assert(files[PERSISTED] == nil)
+        gmInte.setupWebSocket()
+        local socket = sockets[#sockets]
+        ready(socket)
+        return sentEndpoints(socket)
+    end
+    local function packet(endpoint) return util.TableToJSON({ action = 'addon.request', id = 'saved:' .. endpoint, method = 'POST', endpoint = endpoint }) end
+    local endpoints = save('server-id', {
+        { id = 'a', packet = packet('/fresh'), expiresAt = os.time() + 1 },
+        { id = 'b', packet = packet('/expired'), expiresAt = os.time() },
+        { id = string.rep('c', 97), packet = packet('/bad-id'), expiresAt = os.time() + 60 },
+        { id = 'd', packet = 42, expiresAt = os.time() + 60 },
+        'not a request',
+    })
+    assert(#endpoints == 1 and endpoints[1] == '/fresh')
+    assert(#save('another-server', { { id = 'e', packet = packet('/other'), expiresAt = os.time() + 60 } }) == 0)
+    files[PERSISTED] = 'json:missing'
+    loadGLua('lua/gmod_integration/core/api/sv_websocket.lua')
+    assert(files[PERSISTED] == nil)
+end)
+
+test('only 2 MiB of events are saved for the next map', function()
+    local body = { padding = string.rep('x', 1024 * 1024) }
+    for _ = 1, 3 do assert(gmInte.api.postEvent('/servers/:serverID/logs', body)) end
+    hook.Run('ShutDown')
+    local saved = util.JSONToTable(files[PERSISTED])
+    assert(#saved.requests == 1)
 end)
 
 test('rejects oversized packets and limits queued bytes', function()

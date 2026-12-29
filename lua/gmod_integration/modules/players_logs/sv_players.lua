@@ -11,19 +11,19 @@ end
 
 function gmInte.playerConnect(data)
     data.steamID64 = util.SteamIDTo64(data.networkid)
-    gmInte.api.post("/servers/:serverID/players/" .. util.SteamIDTo64(data.networkid) .. "/connect", data)
+    gmInte.api.postEvent("/servers/:serverID/players/" .. util.SteamIDTo64(data.networkid) .. "/connect", data)
 end
 
 function gmInte.playerDisconnected(ply)
     if !ply:IsValid() || !ply:IsPlayer(ply) then return end
-    gmInte.api.post("/servers/:serverID/players/" .. ply:SteamID64() .. "/disconnect", {
+    gmInte.api.postEvent("/servers/:serverID/players/" .. ply:SteamID64() .. "/disconnect", {
         ["player"] = gmInte.getPlayerFormat(ply),
     })
 end
 
 function gmInte.playerChangedTeam(ply, oldTeam, newTeam)
     if !ply:IsValid() || !ply:IsPlayer(ply) then return end
-    gmInte.api.post("/servers/:serverID/players/" .. ply:SteamID64() .. "/team", {
+    gmInte.api.postEvent("/servers/:serverID/players/" .. ply:SteamID64() .. "/team", {
         ["player"] = gmInte.getPlayerFormat(ply),
         ["oldTeam"] = gmInte.getTeamFormat(oldTeam),
         ["newTeam"] = gmInte.getTeamFormat(newTeam)

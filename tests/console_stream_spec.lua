@@ -51,7 +51,7 @@ local function reset(settings)
         JSONToTable = function(key) return clone(encoded[key]) end,
     }
     player = { GetAll = function() return {} end }
-    file = { Write = function(_, data) options.persisted = util.JSONToTable(data) end }
+    file = { Write = function(_, data) options.persisted = util.JSONToTable(data) end, Exists = function() return false end }
     gmInte = {
         config = {}, version = "5.2.8", previusVersion = "5.2.8", useDataConfig = true,
         log = function() end, logWarning = function() end, logError = function() end, logHint = function() end,

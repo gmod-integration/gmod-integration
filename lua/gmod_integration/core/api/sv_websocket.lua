@@ -1,8 +1,12 @@
 local MAX_PACKET_BYTES = 12 * 1024 * 1024
-local MAX_REQUESTS = 128
+local MAX_REQUESTS = 512
 local MAX_BUFFER_BYTES = 24 * 1024 * 1024
 local MAX_IN_FLIGHT = 4
 local REQUEST_TIMEOUT = 30
+-- Events (chat, player activity, logs) wait this long for the connection, across a map change or restart.
+local DURABLE_QUEUE_TIMEOUT = 600
+local MAX_PERSISTED_BYTES = 2 * 1024 * 1024
+local PERSISTED_QUEUE = "gm_integration/pending_requests.json"
 local pending = {}
 local queued = {}
 local bufferedBytes = 0
@@ -16,6 +20,8 @@ local retryDelay = 1
 local openingAt = nil
 local stopped = false
 local draining = false
+local persisted = {}
+local persistedBytes = 0
 
 local function resetConsoleStream()
     gmInte.config.consoleLiveExporter = false
@@ -97,23 +103,77 @@ local function transmit(request)
     return true
 end
 
+-- Expiry is checked across the whole queue: a waiting event must not hold back the timeout of a
+-- shorter-lived request queued behind it.
+local function expireQueue()
+    local now, kept, expired = SysTime(), {}, {}
+    for _, request in ipairs(queued) do
+        if now >= request.expiresAt then expired[#expired + 1] = request else kept[#kept + 1] = request end
+    end
+    if #expired == 0 then return end
+    queued = kept
+    for _, request in ipairs(expired) do
+        release(request)
+        call(request.failed, 504, { error = "queue_timeout", delivery = "not_sent" })
+    end
+end
+
 local function drainQueue()
     if draining then return end
     draining = true
+    expireQueue()
     while #queued > 0 do
         local request = queued[1]
-        if SysTime() - request.createdAt >= REQUEST_TIMEOUT then
-            table.remove(queued, 1)
-            release(request)
-            call(request.failed, 504, { error = "queue_timeout", delivery = "not_sent" })
-        elseif !connected() || pendingCount >= MAX_IN_FLIGHT || pendingBytes + #request.packet > MAX_BUFFER_BYTES then
-            break
-        else
-            table.remove(queued, 1)
-            transmit(request)
-        end
+        if !connected() || pendingCount >= MAX_IN_FLIGHT || pendingBytes + #request.packet > MAX_BUFFER_BYTES then break end
+        table.remove(queued, 1)
+        transmit(request)
     end
     draining = false
+end
+
+-- Only unsent events are written: a request already on the socket may have been processed, so it is never replayed.
+local function persistQueue()
+    local kept = {}
+    for _, request in ipairs(queued) do
+        if request.durable && persistedBytes + #request.packet <= MAX_PERSISTED_BYTES then
+            persisted[#persisted + 1] = { id = request.id, packet = request.packet, expiresAt = request.wallExpiresAt }
+            persistedBytes = persistedBytes + #request.packet
+            release(request)
+        else
+            kept[#kept + 1] = request
+        end
+    end
+    queued = kept
+    if #persisted == 0 then return end
+    local ok = pcall(function()
+        if !file.Exists("gm_integration", "DATA") then file.CreateDir("gm_integration") end
+        file.Write(PERSISTED_QUEUE, util.TableToJSON({ serverID = gmInte.config.id, requests = persisted }))
+    end)
+    if !ok then gmInte.logError("Unsent events could not be saved for the next map", true) end
+end
+
+local function restoreQueue()
+    if !file.Exists(PERSISTED_QUEUE, "DATA") then return end
+    local raw = file.Read(PERSISTED_QUEUE, "DATA")
+    -- Deleted before use so a crash while restoring cannot replay the same events twice.
+    file.Delete(PERSISTED_QUEUE)
+    local parsed, saved = pcall(util.JSONToTable, isstring(raw) && raw || "")
+    if !parsed || !istable(saved) || saved.serverID != gmInte.config.id || !istable(saved.requests) then return end
+    local now, wallNow, restored = SysTime(), os.time(), 0
+    for _, entry in ipairs(saved.requests) do
+        if istable(entry) && isstring(entry.id) && #entry.id > 0 && #entry.id <= 96 && isstring(entry.packet) && #entry.packet <= MAX_PACKET_BYTES &&
+            isnumber(entry.expiresAt) && entry.expiresAt > wallNow &&
+            requestCount < MAX_REQUESTS && bufferedBytes + #entry.packet <= MAX_BUFFER_BYTES then
+            requestCount = requestCount + 1
+            bufferedBytes = bufferedBytes + #entry.packet
+            table.insert(queued, {
+                id = entry.id, packet = entry.packet, durable = true,
+                expiresAt = now + (entry.expiresAt - wallNow), wallExpiresAt = entry.expiresAt,
+            })
+            restored = restored + 1
+        end
+    end
+    if restored > 0 then gmInte.log("Restored " .. restored .. " unsent events from the previous map", true) end
 end
 
 function gmInte.websocketRequest(params)
@@ -138,11 +198,18 @@ function gmInte.websocketRequest(params)
         call(params.failed, 429, { error = "request_buffer_full" })
         return false
     end
-    local request = { id = id, packet = packet, success = params.success, failed = params.failed, createdAt = SysTime() }
+    local durable = params.durable == true
+    local lifetime = durable && DURABLE_QUEUE_TIMEOUT || REQUEST_TIMEOUT
+    local request = {
+        id = id, packet = packet, success = params.success, failed = params.failed, durable = durable,
+        expiresAt = SysTime() + lifetime, wallExpiresAt = os.time() + lifetime,
+    }
     requestCount = requestCount + 1
     bufferedBytes = bufferedBytes + #packet
     table.insert(queued, request)
     drainQueue()
+    -- Events raised by other shutdown hooks still reach the next map when they could not be sent.
+    if stopped then persistQueue() end
     return id
 end
 
@@ -335,6 +402,7 @@ end)
 hook.Add("ShutDown", "gmInte:WebSocket:Shutdown", function()
     resetConsoleStream()
     stopped = true
+    persistQueue()
     clearQueue("server_stopping")
     -- Let lifecycle hooks write their final packet before closing the transport.
 end)
@@ -360,3 +428,5 @@ timer.Create("gmInte:WebSocket:CheckConnection", 1, 0, function()
     end
     if !stopped && !connected() && !openingAt && now >= retryAt then gmInte.setupWebSocket() end
 end)
+
+restoreQueue()

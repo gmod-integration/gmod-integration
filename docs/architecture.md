@@ -32,7 +32,7 @@ Renaming a file can therefore alter runtime behavior even when its contents do n
 
 - `core/api/sh_api.lua`: local request façade, placeholder resolution and three-second log batching; no HTTP fallback.
 - `core/api/cl_relay.lua` and `sv_relay.lua`: bounded, identity-checked player-tool transfers through the dedicated server.
-- `core/api/sv_websocket.lua`: authenticated protocol readiness, allowlisted command dispatch, correlated request callbacks, bounded FIFO and reconnect backoff.
+- `core/api/sv_websocket.lua`: authenticated protocol readiness, allowlisted command dispatch, correlated request callbacks, bounded FIFO, events saved across map changes and reconnect backoff.
 - `core/config/`: defaults, persisted settings, web synchronization, console commands, and admin UI.
 - `core/net/`: one multiplexed `gmIntegration` net channel with realm-specific message allowlists.
 - `core/net/sh_json.lua`: bounded JSON decoding shared by the net receivers and upload relay. Player API token issuance is removed.
@@ -55,7 +55,7 @@ Renaming a file can therefore alter runtime behavior even when its contents do n
 ### Platform requests
 
 ```text
-Server hook/module -> gmInte.api.get/post/postLog
+Server hook/module -> gmInte.api.get/post/postEvent/postLog
                    -> bounded unsent FIFO -> authenticated WebSocket
                    -> addon.request -> shared allowlisted backend model
                    <- addon.response with matching id/status/body
@@ -68,13 +68,19 @@ Player screenshot/report/error -> compressed chunks over Garry's Mod net
 Screenshot acknowledgements separately confirm storage (`saved`) and Discord publication
 (`discordDelivered`). The relay forwards only these booleans and fixed delivery reasons; images,
 stored records and credentials stay server-side. A Discord failure keeps the saved capture and
-shows an explicit player notice. Failed chat deliveries produce bounded administrator diagnostics.
-Neither path automatically replays an uncertain Discord publication.
+shows an explicit player notice. Failed chat deliveries produce bounded administrator diagnostics; a
+connection that drops after a message was sent is only logged in debug mode, because the platform
+still finishes what it received. Neither path automatically replays an uncertain Discord publication.
 
 The façade retains local endpoint names and resolves `:serverID` (and client-side `:steamID64`). These
 are dispatch keys, not HTTP calls. Only `addon.ready` protocol 1 confirms the connection; TCP open is
-insufficient. At most four requests are in flight and 128 requests / 24 MiB are buffered. Requests
-expire, and already-sent mutations are never replayed after a lost acknowledgement. Reconnects use
+insufficient. At most four requests are in flight and 512 requests / 24 MiB are buffered. Unsent
+requests fail after 30 seconds. Events sent with `postEvent` (chat, player connections, disconnections
+and team changes, logs, names, bans, kicks, warnings, group sync and server start) instead wait up to
+10 minutes for the connection. On a map change or restart, up to 2 MiB of these unsent events are
+saved to `data/gm_integration/pending_requests.json`; the next map deletes the file, drops expired or
+foreign entries, and sends the rest before its own requests. Already-sent mutations are never saved or
+replayed after a lost acknowledgement. Reconnects use
 exponential backoff independently of any HTTP response. A credential change discards old queued work.
 DNS hostnames use `wss`; plaintext `ws` is selected only for exact `localhost` or canonical private/loopback
 IPv4 literals. A hostname resembling a private address does not disable TLS. These local plaintext

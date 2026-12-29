@@ -2,8 +2,16 @@ function gmInte.wsPlayerSay(data)
     gmInte.SendNet("wsRelayDiscordChat", data, nil)
 end
 
+-- The socket closed after the message left: the platform still finishes the request, so this is
+-- not a relay failure. A message that could not be sent at all waits for the connection instead.
+local DROPPED_AFTER_SENDING = { connection_lost = true, connection_error = true, connection_replaced = true }
+
 local nextRelayWarningAt = 0
-local function reportRelayFailure(status)
+local function reportRelayFailure(status, body)
+    if istable(body) && body.delivery == "uncertain" && DROPPED_AFTER_SENDING[body.error] then
+        gmInte.log("A chat message was sent just before the connection dropped; its delivery cannot be confirmed", true)
+        return
+    end
     if CurTime() < nextRelayWarningAt then return end
     nextRelayWarningAt = CurTime() + 60
     local message = gmInte.getTranslation("chat.relay_failed", "The chat relay could not confirm delivery to Discord. Check the server console and relay configuration.")
@@ -17,7 +25,7 @@ local function reportRelayFailure(status)
 end
 
 function gmInte.playerSay(ply, text, teamOnly)
-    return gmInte.api.post("/servers/:serverID/players/" .. ply:SteamID64() .. "/say", {
+    return gmInte.api.postEvent("/servers/:serverID/players/" .. ply:SteamID64() .. "/say", {
         ["player"] = gmInte.getPlayerFormat(ply),
         ["text"] = text,
         ["teamOnly"] = teamOnly,
